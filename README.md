@@ -46,22 +46,35 @@ For cross-device synchronization:
      );
 
      alter table books enable row level security;
-
-     create policy "Allow anonymous access" on books
-       for all using (true) with check (true);
      ```
+   - With row level security on and no policy, the table is closed to everyone. Add a policy that allows only your own account (see [Sign-in](#-sign-in)). Allowing every signed-in user is not enough, because anyone with a Google account can sign in.
 
-3. **Configure the App**:
+3. **Turn on Google sign-in**:
+   - In Google Cloud, create an OAuth client of type "Web application" with the authorised redirect URI `https://<your-project>.supabase.co/auth/v1/callback`
+   - In Supabase, under **Authentication → Sign In / Providers → Google**, enable Google and paste the client ID and secret
+   - Under **Authentication → URL Configuration → Redirect URLs**, add the address of the app, with and without `index.html` (the installed app opens `index.html`)
+
+4. **Configure the App**:
    - Open the app in your browser
    - Click the "Sync" button (or the ⚙️ settings button)
    - Paste your Supabase Project URL and API key
    - Click "Save & Sync"
+   - Click "Sign in with Google"
 
-4. **On Other Devices**:
+5. **On Other Devices**:
    - Open the app
    - Click "Sync"
    - Enter the same Supabase Project URL and API key
-   - Click "Save & Sync" to pull your data
+   - Click "Save & Sync", then "Sign in with Google" to pull your data
+
+## 🔑 Sign-in
+
+Syncing needs a Google sign-in. You stay signed in between visits, and "Sign out" signs out this device only.
+
+- **Signed out**: the books saved on this device are still shown, and you can add more. Nothing is read from or written to Supabase.
+- **After signing in**: the app syncs, uploading books added while signed out.
+- **Empty cloud result**: a locked table returns an empty list rather than an error. If that would replace books on this device, the app asks first.
+- **Deleting while signed out or offline**: only removes the book from this device; a synced copy comes back at the next sync.
 
 ## 📥 Importing Your Existing Data
 
@@ -154,6 +167,7 @@ If you have an Excel file with your books:
 ### Dependencies
 
 - **SheetJS (xlsx)**: For Excel import functionality
+- **supabase-js 2.121.0**: For Google sign-in and session refresh
 - **Supabase REST API**: For database synchronization
 - **Google Fonts (Inter)**: For typography
 
@@ -164,7 +178,8 @@ All dependencies are loaded via CDN - no installation required.
 - Your Supabase API key is stored only in your browser's localStorage
 - Data is never sent to any server except your own Supabase project (if you enable sync)
 - You can use the app completely offline with local storage only
-- The `anon` API key is safe to use client-side, but relies on the Row Level Security policy you set on the `books` table — the setup SQL above grants full read/write to anyone holding that key, matching a personal single-user setup. Don't share your API key or make the repo public with the key hardcoded in it.
+- The `anon` API key is safe to use client-side, but relies on the Row Level Security policy you set on the `books` table. Restrict that policy to your own account.
+- Sync requests send your signed-in access token; the session is stored in your browser's localStorage
 
 ## 📱 Progressive Web App (PWA)
 
@@ -221,6 +236,7 @@ Edit the CSS variables in `styles.css`:
 ## 🐛 Troubleshooting
 
 **Books not syncing?**
+- Check that you are signed in, with the account your policy allows
 - Check your Supabase Project URL and API key are correct
 - Verify the `books` table exists (see setup SQL above)
 - Check your internet connection

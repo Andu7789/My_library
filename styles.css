@@ -851,3 +851,16 @@ body {
 ::-webkit-scrollbar-thumb:hover {
     background: var(--surface-light);
 }
+
+/* Sign-in bar */
+.auth-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin: -15px 0 25px;
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+}

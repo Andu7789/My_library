@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'my-library-v1';
+const CACHE_VERSION = 'my-library-v2';
 const PRECACHE_URLS = [
     './',
     'index.html',
@@ -8,6 +8,7 @@ const PRECACHE_URLS = [
     'icons/icon-192.png',
     'icons/icon-512.png',
     'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
+    'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.js',
 ];
 
 self.addEventListener('install', (event) => {
@@ -45,8 +46,11 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
         fetch(request)
             .then((response) => {
-                const copy = response.clone();
-                caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
+                // Don't keep one-time sign-in codes in the cache
+                if (!url.searchParams.has('code')) {
+                    const copy = response.clone();
+                    caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
+                }
                 return response;
             })
             .catch(() => caches.match(request).then((cached) => cached || caches.match('index.html')))

@@ -17,6 +17,9 @@ class ReadingLibrary {
         this.syncInProgress = false;
         this.pendingSync = false;
         this.activeAuthorFilter = '';
+        this.supabaseClient = null;
+        this.authSubscription = null;
+        this.authStorageKey = '';
 
         this.init();
     }
@@ -27,18 +30,139 @@ class ReadingLibrary {
         this.setupEventListeners();
         this.updateUI();
         this.setCurrentYear();
-        this.updateConnectionDisplay();
+        this.initAuth();
     }
 
     updateConnectionDisplay() {
         const display = document.getElementById('connectionDisplay');
-        if (this.settings.supabaseUrl && this.settings.supabaseKey) {
-            display.textContent = 'Connected';
-            display.style.display = 'inline';
-        } else {
+        if (!this.supabaseClient) {
             display.textContent = 'Not synced';
-            display.style.display = 'inline';
+        } else {
+            display.textContent = this.getSignedInEmail() ? 'Signed in' : 'Sign in to sync';
         }
+        display.style.display = 'inline';
+    }
+
+    // Authentication
+    initAuth() {
+        this.showAuthRedirectError();
+        this.createSupabaseClient();
+    }
+
+    createSupabaseClient() {
+        if (this.authSubscription) {
+            this.authSubscription.unsubscribe();
+            this.authSubscription = null;
+            this.supabaseClient.auth.stopAutoRefresh();
+        }
+        this.supabaseClient = null;
+        this.authStorageKey = '';
+
+        const { supabaseUrl, supabaseKey } = this.settings;
+
+        // window.supabase is missing if the CDN script could not load; the app
+        // then keeps working as a local-only library.
+        if (window.supabase && supabaseUrl && supabaseKey) {
+            try {
+                const url = this.normalizeSupabaseUrl(supabaseUrl);
+                // One storage slot per project, so a session is never reused
+                // against a different Supabase URL.
+                this.authStorageKey = `libraryAuth:${new URL(url).host}`;
+                this.supabaseClient = window.supabase.createClient(url, supabaseKey, {
+                    auth: {
+                        storageKey: this.authStorageKey,
+                        persistSession: true,
+                        autoRefreshToken: true,
+                        detectSessionInUrl: true,
+                        flowType: 'pkce'
+                    }
+                });
+                const { data } = this.supabaseClient.auth.onAuthStateChange((event, session) => {
+                    // Deferred: calling back into supabase-js from inside this callback can deadlock
+                    setTimeout(() => this.handleAuthChange(session), 0);
+                });
+                this.authSubscription = data.subscription;
+            } catch (error) {
+                console.error('Could not create Supabase client:', error);
+                this.supabaseClient = null;
+            }
+        }
+
+        this.updateAuthUI();
+    }
+
+    handleAuthChange(session) {
+        this.updateAuthUI();
+
+        // Sync once after the user has actually signed in, not on every visit
+        if (session && localStorage.getItem('librarySyncAfterSignIn')) {
+            localStorage.removeItem('librarySyncAfterSignIn');
+            this.syncWithSupabase('sync');
+        }
+    }
+
+    // For display only. Read from storage so that being offline with an expired
+    // access token doesn't look like being signed out. Remote requests always go
+    // through getSession() instead.
+    getSignedInEmail() {
+        if (!this.supabaseClient) return '';
+        try {
+            const stored = JSON.parse(localStorage.getItem(this.authStorageKey));
+            return stored?.user?.email || '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    updateAuthUI() {
+        const email = this.getSignedInEmail();
+        document.getElementById('authStatus').textContent = email ? `Signed in as ${email}` : 'Sign in to sync';
+        document.getElementById('signInBtn').classList.toggle('hidden', !!email);
+        document.getElementById('signOutBtn').classList.toggle('hidden', !email);
+        this.updateConnectionDisplay();
+    }
+
+    async signInWithGoogle() {
+        if (!this.supabaseClient) {
+            this.showToast('Sign-in is unavailable. Check your connection and sync settings, then reload.', 'error');
+            return;
+        }
+        if (!navigator.onLine) {
+            this.showToast('You are offline. Connect to the internet to sign in.', 'error');
+            return;
+        }
+
+        localStorage.setItem('librarySyncAfterSignIn', '1');
+        const { error } = await this.supabaseClient.auth.signInWithOAuth({
+            provider: 'google',
+            options: { redirectTo: window.location.origin + window.location.pathname }
+        });
+        if (error) {
+            this.showToast('Sign-in failed: ' + error.message, 'error');
+        }
+    }
+
+    async signOut() {
+        localStorage.removeItem('librarySyncAfterSignIn');
+        // 'local' signs out this device only, and works offline
+        const { error } = await this.supabaseClient.auth.signOut({ scope: 'local' });
+        if (error) console.warn('Sign out:', error);
+        this.updateAuthUI();
+        if (!this.getSignedInEmail()) {
+            this.showToast('Signed out. Your books are still on this device.', 'success');
+        }
+    }
+
+    // Google or Supabase report a failed sign-in in the redirect URL
+    showAuthRedirectError() {
+        const query = new URLSearchParams(window.location.search);
+        const hash = new URLSearchParams(window.location.hash.slice(1));
+        const message = query.get('error_description') || hash.get('error_description');
+        if (!message) return;
+
+        localStorage.removeItem('librarySyncAfterSignIn');
+        history.replaceState(null, '', window.location.pathname);
+        this.showToast('Sign-in failed: ' + message, 'error');
     }
 
     // Data Management
@@ -90,6 +214,11 @@ class ReadingLibrary {
             return;
         }
 
+        if (!this.getSignedInEmail()) {
+            this.showToast('Sign in to sync', 'error');
+            return;
+        }
+
         // Queue mechanism to prevent concurrent syncs
         if (this.syncInProgress) {
             this.pendingSync = true;
@@ -109,12 +238,14 @@ class ReadingLibrary {
                 this.showToast('Pushed to cloud successfully!', 'success');
             } else if (action === 'pull') {
                 // Force pull from Supabase (overwrites local)
-                await this.pullFromSupabase();
-                this.showToast('Pulled from cloud successfully!', 'success');
+                if (await this.pullFromSupabase()) {
+                    this.showToast('Pulled from cloud successfully!', 'success');
+                }
             } else {
                 // Smart sync: push local-only books, then refresh from the authoritative remote table
-                await this.smartSync();
-                this.showToast('Synced successfully!', 'success');
+                if (await this.smartSync()) {
+                    this.showToast('Synced successfully!', 'success');
+                }
             }
         } catch (error) {
             console.error('Sync error:', error);
@@ -122,7 +253,7 @@ class ReadingLibrary {
             // Show detailed error message to help with troubleshooting
             let errorMsg = error.message;
             if (errorMsg.includes('401') || errorMsg.includes('403')) {
-                errorMsg = 'Unauthorized - Check your Supabase URL and API key.';
+                errorMsg = 'Unauthorized - this account may not have access. Try signing out and in again.';
             } else if (errorMsg.includes('404')) {
                 errorMsg = '404 Not Found - Check your Supabase URL, or make sure the "books" table exists.';
             }
@@ -142,10 +273,25 @@ class ReadingLibrary {
         }
     }
 
-    getSupabaseHeaders(extra = {}) {
+    // Every Supabase data request gets its headers here, so none can be sent
+    // without a signed-in session.
+    async getAccessToken() {
+        if (!this.supabaseClient) throw new Error('Sign in to sync');
+
+        // getSession() refreshes an expired access token
+        const { data: { session }, error } = await this.supabaseClient.auth.getSession();
+        if (session) return session.access_token;
+
+        this.updateAuthUI();
+        throw new Error(error && this.getSignedInEmail()
+            ? 'Could not refresh your sign-in. Check your connection.'
+            : 'Sign in to sync');
+    }
+
+    async getSupabaseHeaders(extra = {}) {
         return {
             'apikey': this.settings.supabaseKey,
-            'Authorization': `Bearer ${this.settings.supabaseKey}`,
+            'Authorization': `Bearer ${await this.getAccessToken()}`,
             'Content-Type': 'application/json',
             ...extra
         };
@@ -185,6 +331,7 @@ class ReadingLibrary {
     async smartSync() {
         console.log(`[SYNC DEBUG] Starting smartSync. Local books: ${this.books.length}`);
 
+        const startIds = new Set(this.books.map(b => b.id));
         const remoteBooks = await this.fetchSupabaseBooks();
         const remoteIds = new Set(remoteBooks.map(b => b.id));
 
@@ -197,16 +344,41 @@ class ReadingLibrary {
         }
 
         // Supabase is the source of truth; refresh local cache from it
-        this.books = localOnly.length > 0 ? await this.fetchSupabaseBooks() : remoteBooks;
+        const latest = localOnly.length > 0 ? await this.fetchSupabaseBooks() : remoteBooks;
+        return this.replaceLocalBooks(latest, startIds);
+    }
+
+    // The only place remote data replaces the local library. A locked table
+    // answers 200 with an empty list, so an empty result never wipes local books
+    // without confirmation.
+    replaceLocalBooks(remoteBooks, startIds) {
+        if (remoteBooks.length === 0 && this.books.length > 0) {
+            const replace = confirm(
+                `The cloud returned no books, but this device has ${this.books.length}.\n\n` +
+                'This can happen if you are signed in with the wrong account.\n\n' +
+                'OK: delete the books on this device.\nCancel: keep them.'
+            );
+            if (!replace) {
+                this.showToast('Kept the books on this device', 'success');
+                return false;
+            }
+            this.books = [];
+        } else {
+            // Keep books added here while the request was in flight
+            const remoteIds = new Set(remoteBooks.map(b => b.id));
+            const addedMeanwhile = this.books.filter(b => !startIds.has(b.id) && !remoteIds.has(b.id));
+            this.books = [...addedMeanwhile, ...remoteBooks];
+        }
+
         this.saveBooks();
-        this.renderBooks();
         console.log(`[SYNC DEBUG] Sync complete! Total books: ${this.books.length}`);
+        return true;
     }
 
     async fetchSupabaseBooks() {
         console.log(`[SYNC DEBUG] Fetching books from Supabase...`);
         const response = await fetch(this.getBooksUrl('?select=*&order=added_date.desc'), {
-            headers: this.getSupabaseHeaders()
+            headers: await this.getSupabaseHeaders()
         });
 
         if (!response.ok) {
@@ -222,9 +394,8 @@ class ReadingLibrary {
     }
 
     async pullFromSupabase() {
-        this.books = await this.fetchSupabaseBooks();
-        this.saveBooks();
-        this.renderBooks();
+        const startIds = new Set(this.books.map(b => b.id));
+        return this.replaceLocalBooks(await this.fetchSupabaseBooks(), startIds);
     }
 
     async pushAllToSupabase() {
@@ -233,7 +404,7 @@ class ReadingLibrary {
 
         const response = await fetch(this.getBooksUrl(), {
             method: 'POST',
-            headers: this.getSupabaseHeaders({ 'Prefer': 'resolution=merge-duplicates,return=minimal' }),
+            headers: await this.getSupabaseHeaders({ 'Prefer': 'resolution=merge-duplicates,return=minimal' }),
             body: JSON.stringify(this.books.map(b => this.toRemoteBook(b)))
         });
 
@@ -248,7 +419,7 @@ class ReadingLibrary {
     async insertSupabaseBook(book) {
         const response = await fetch(this.getBooksUrl(), {
             method: 'POST',
-            headers: this.getSupabaseHeaders({ 'Prefer': 'resolution=merge-duplicates,return=minimal' }),
+            headers: await this.getSupabaseHeaders({ 'Prefer': 'resolution=merge-duplicates,return=minimal' }),
             body: JSON.stringify(this.toRemoteBook(book))
         });
 
@@ -262,7 +433,7 @@ class ReadingLibrary {
     async deleteSupabaseBook(id) {
         const response = await fetch(this.getBooksUrl(`?id=eq.${encodeURIComponent(id)}`), {
             method: 'DELETE',
-            headers: this.getSupabaseHeaders()
+            headers: await this.getSupabaseHeaders()
         });
 
         if (!response.ok) {
@@ -288,20 +459,17 @@ class ReadingLibrary {
         this.saveBooks();
         console.log(`[SYNC DEBUG] Book added to local storage. Total books: ${this.books.length}`);
 
-        // Auto-sync if configured
-        if (this.settings.supabaseUrl && this.settings.supabaseKey) {
-            console.log(`[SYNC DEBUG] Supabase configured, pushing new book...`);
-            try {
-                await this.insertSupabaseBook(book);
-            } catch (error) {
-                console.error('[SYNC DEBUG] Failed to sync new book:', error);
-                this.showToast('Saved locally, but failed to sync: ' + error.message, 'error');
-            }
-        } else {
-            console.log(`[SYNC DEBUG] No auto-sync: Supabase not configured`);
+        if (!this.getSignedInEmail()) {
+            return 'Saved on this device. Sign in to sync.';
         }
 
-        return book;
+        try {
+            await this.insertSupabaseBook(book);
+            return 'Book added successfully!';
+        } catch (error) {
+            console.error('[SYNC DEBUG] Failed to sync new book:', error);
+            return 'Saved on this device, but not synced: ' + error.message;
+        }
     }
 
     async deleteBook(id) {
@@ -311,14 +479,16 @@ class ReadingLibrary {
         console.log(`[DELETE DEBUG] Books after filter: ${this.books.length}`);
         this.saveBooks();
 
-        if (this.settings.supabaseUrl && this.settings.supabaseKey) {
-            console.log(`[DELETE DEBUG] Syncing deletion to Supabase...`);
-            try {
-                await this.deleteSupabaseBook(id);
-            } catch (error) {
-                console.error('[DELETE DEBUG] Failed to sync deletion:', error);
-                this.showToast('Deleted locally, but failed to sync: ' + error.message, 'error');
-            }
+        if (!this.getSignedInEmail()) {
+            return 'Deleted on this device only. A synced copy will return at the next sync.';
+        }
+
+        try {
+            await this.deleteSupabaseBook(id);
+            return 'Book deleted';
+        } catch (error) {
+            console.error('[DELETE DEBUG] Failed to sync deletion:', error);
+            return 'Deleted on this device only: ' + error.message;
         }
     }
 
@@ -493,9 +663,9 @@ class ReadingLibrary {
 
         if (book && confirm(`Delete "${book.title}"?`)) {
             console.log(`[DELETE DEBUG] User confirmed deletion`);
-            await this.deleteBook(id);
+            const message = await this.deleteBook(id);
             console.log(`[DELETE DEBUG] Delete completed`);
-            this.showToast('Book deleted', 'success');
+            this.showToast(message, 'success');
         } else {
             console.log(`[DELETE DEBUG] Deletion cancelled or book not found`);
         }
@@ -684,16 +854,23 @@ class ReadingLibrary {
             return;
         }
 
+        // The access token belongs to the saved project; never send it anywhere else
+        const unsaved = this.normalizeSupabaseUrl(url) !== this.normalizeSupabaseUrl(this.settings.supabaseUrl)
+            || key !== this.settings.supabaseKey;
+        if (unsaved) {
+            statusDiv.innerHTML = '<span style="color: #f59e0b;">Save these settings and sign in, then test again.</span>';
+            return;
+        }
+        if (!this.getSignedInEmail()) {
+            statusDiv.innerHTML = '<span style="color: #f59e0b;">Sign in to sync, then test the connection.</span>';
+            return;
+        }
+
         statusDiv.innerHTML = '<span style="color: #3b82f6;">⏳ Testing connection...</span>';
 
         try {
             const response = await fetch(`${this.normalizeSupabaseUrl(url)}/rest/v1/books?select=id`, {
-                headers: {
-                    'apikey': key,
-                    'Authorization': `Bearer ${key}`,
-                    'Prefer': 'count=exact',
-                    'Range': '0-0'
-                }
+                headers: await this.getSupabaseHeaders({ 'Prefer': 'count=exact', 'Range': '0-0' })
             });
 
             if (!response.ok) {
@@ -712,10 +889,13 @@ class ReadingLibrary {
     }
 
     saveSettingsForm() {
-        this.settings.supabaseUrl = document.getElementById('supabaseUrl').value.trim();
-        this.settings.supabaseKey = document.getElementById('supabaseKey').value.trim();
+        const url = document.getElementById('supabaseUrl').value.trim();
+        const key = document.getElementById('supabaseKey').value.trim();
+        const changed = url !== this.settings.supabaseUrl || key !== this.settings.supabaseKey;
+        this.settings.supabaseUrl = url;
+        this.settings.supabaseKey = key;
         this.saveSettings();
-        this.updateConnectionDisplay();
+        if (changed) this.createSupabaseClient();
         this.closeSettings();
 
         if (this.settings.supabaseUrl && this.settings.supabaseKey) {
@@ -875,7 +1055,7 @@ class ReadingLibrary {
         this.saveBooks();
 
         // Now sync once after all imports
-        if (this.settings.supabaseUrl && this.settings.supabaseKey) {
+        if (this.getSignedInEmail()) {
             await this.syncWithSupabase('sync');
         }
 
@@ -925,7 +1105,7 @@ class ReadingLibrary {
                 return;
             }
 
-            await this.addBook(title, author, year, notes);
+            const message = await this.addBook(title, author, year, notes);
 
             // Reset form
             e.target.reset();
@@ -933,7 +1113,7 @@ class ReadingLibrary {
             document.getElementById('bookSuggestions').classList.add('hidden');
             document.getElementById('authorSuggestions').classList.add('hidden');
 
-            this.showToast('Book added successfully!', 'success');
+            this.showToast(message, 'success');
         });
 
         // Autocomplete
@@ -976,6 +1156,14 @@ class ReadingLibrary {
                 // Use smart sync by default (merges local and remote)
                 this.syncWithSupabase('sync');
             }
+        });
+
+        document.getElementById('signInBtn').addEventListener('click', () => {
+            this.signInWithGoogle();
+        });
+
+        document.getElementById('signOutBtn').addEventListener('click', () => {
+            this.signOut();
         });
 
         // Import button
